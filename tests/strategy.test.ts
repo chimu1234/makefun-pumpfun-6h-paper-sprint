@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BotState, type Batch, type Hello } from '../vendor/makefun-bot.ts';
-import { createStrategy } from '../strategy.ts';
+import { createStrategy, DEFAULT_PARAMS } from '../strategy.ts';
 
 const LAM = 1_000_000_000n;
 const MINT_A = 'A9ZsRiYZsG1111111111111111111111111111111111';
@@ -98,7 +98,7 @@ test('whale entry: buys when cumulative buys cross 25 SOL within 5 slots', () =>
   assert.equal(orders[0]!.length, 1);
   assert.equal(orders[0]![0].side, 'buy');
   assert.equal(orders[0]![0].mint, MINT_A);
-  // Stake 0.5 SOL but the 1% cap on 30 SOL real reserve binds: 0.30 SOL.
+  // Whale entries start at the 1% cap: initial 0.5 SOL, but the cap on 30 SOL real reserve binds at 0.30 SOL.
   assert.equal(String(orders[0]![0].quote_lamports), (30n * LAM / 100n).toString());
 });
 
@@ -174,7 +174,7 @@ test('determinism: two identical runs give byte-identical orders', () => {
   assert.equal(s(a), s(b));
 });
 
-test('exit: take-profit sells the whole position when value clears +60%', () => {
+test('exit: take-profit sells the whole position when value clears +128%', () => {
   const bot = createStrategy();
   const state = new BotState(hello());
   // Buy MINT_A as a whale (30 SOL from 5 buyers), then simulate holding 1000 tokens that cost 0.3 SOL.
@@ -188,16 +188,118 @@ test('exit: take-profit sells the whole position when value clears +60%', () => 
   ]);
   state.applyBatch(b1);
   bot.onBatch(state, b1);
-  // Fill the buy: tokens 300000, cost 300000000 lamports, then price doubles.
+  // Fill the buy: tokens 300000, cost 300000000 lamports, then price rises 2.4x (value ~+137%, past the +128% TP).
   const held: Batch = {
     type: 'batch', seq: 1, slot: 103, events: [],
-    marks: [{ mint: MINT_A, slot: 103, virtual_token_reserves: '1000000000000', virtual_quote_reserves: '2060000000000', real_token_reserves: '999000000000', real_quote_reserves: '30000000000' }],
+    marks: [{ mint: MINT_A, slot: 103, virtual_token_reserves: '1000000000000', virtual_quote_reserves: '2400000000000', real_token_reserves: '999000000000', real_quote_reserves: '30000000000' }],
     fills: [{ client_id: 'o1', mint: MINT_A, side: 'buy', status: 'filled', reason: null, decided_slot: 100, slot: 102, quote_lamports: '300000000', token_amount: '300000', fee_lamports: '0', tx_fee_lamports: '105000', fee_fallback: false }],
-    account: { cash_lamports: '9699895000', positions: [{ mint: MINT_A, token_amount: '300000', cost_lamports: '300000000' }] },
+    account: { cash_lamports: '9699895000', positions: [{ mint: MINT_A, token_amount: '300000000', cost_lamports: '300000000' }] },
   };
   state.applyBatch(held);
   const orders = bot.onBatch(state, held) as any[];
   assert.equal(orders.length, 1);
   assert.equal(orders[0].side, 'sell');
-  assert.equal(String(orders[0].token_amount), '300000');
+  assert.equal(String(orders[0].token_amount), '300000000');
+});
+
+test('pyramid add: adds 0.2 SOL while price rises and net flow stays positive', () => {
+  const bot = createStrategy();
+  const state = new BotState(hello());
+  const b1 = batch(0, 100, [
+    createEvent(MINT_A, 100, CREATOR),
+    buyTrade(MINT_A, 100, BUYER1, 6n * LAM, 1006n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER2, 6n * LAM, 1012n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER3, 6n * LAM, 1018n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER4, 6n * LAM, 1024n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER5, 6n * LAM, 1030n * LAM, 1000n * LAM, 30n * LAM),
+  ]);
+  state.applyBatch(b1);
+  const first = bot.onBatch(state, b1) as any[];
+  assert.equal(first.length, 1);
+  assert.equal(String(first[0].quote_lamports), (30n * LAM / 100n).toString());
+  // Fill the initial 0.30 SOL buy (300000000 tokens); price rises to 1.15 (position +13%, past the +10% add gate) and another 5 SOL buys in.
+  const b2: Batch = {
+    type: 'batch', seq: 1, slot: 102,
+    events: [buyTrade(MINT_A, 102, BUYER2, 5n * LAM, 1150n * LAM, 1000n * LAM, 35n * LAM)],
+    marks: [{ mint: MINT_A, slot: 102, virtual_token_reserves: '1000000000000', virtual_quote_reserves: '1150000000000', real_token_reserves: '999000000000', real_quote_reserves: '35000000000' }],
+    fills: [{ client_id: 'o1', mint: MINT_A, side: 'buy', status: 'filled', reason: null, decided_slot: 100, slot: 102, quote_lamports: '300000000', token_amount: '300000000', fee_lamports: '0', tx_fee_lamports: '105000', fee_fallback: false }],
+    account: { cash_lamports: '9699895000', positions: [{ mint: MINT_A, token_amount: '300000000', cost_lamports: '300000000' }] },
+  };
+  state.applyBatch(b2);
+  const adds = bot.onBatch(state, b2) as any[];
+  assert.equal(adds.length, 1);
+  assert.equal(adds[0].side, 'buy');
+  assert.equal(adds[0].mint, MINT_A);
+  // One add tranche of 0.2 SOL (1% cap on 35 SOL real reserve is 0.35, does not bind).
+  assert.equal(String(adds[0].quote_lamports), (20n * LAM / 100n).toString());
+});
+
+test('pyramid add blocked: no add when the price falls below the last buy', () => {
+  const bot = createStrategy();
+  const state = new BotState(hello());
+  const b1 = batch(0, 100, [
+    createEvent(MINT_A, 100, CREATOR),
+    buyTrade(MINT_A, 100, BUYER1, 6n * LAM, 1006n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER2, 6n * LAM, 1012n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER3, 6n * LAM, 1018n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER4, 6n * LAM, 1024n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER5, 6n * LAM, 1030n * LAM, 1000n * LAM, 30n * LAM),
+  ]);
+  state.applyBatch(b1);
+  bot.onBatch(state, b1);
+  // Fill the initial buy; price falls to 1.00 (below the 1.03 decision price) with buys still flowing in.
+  const b2: Batch = {
+    type: 'batch', seq: 1, slot: 102,
+    events: [buyTrade(MINT_A, 102, BUYER2, 5n * LAM, 1000n * LAM, 1000n * LAM, 35n * LAM)],
+    marks: [{ mint: MINT_A, slot: 102, virtual_token_reserves: '1000000000000', virtual_quote_reserves: '1000000000000', real_token_reserves: '999000000000', real_quote_reserves: '35000000000' }],
+    fills: [{ client_id: 'o1', mint: MINT_A, side: 'buy', status: 'filled', reason: null, decided_slot: 100, slot: 102, quote_lamports: '50000000', token_amount: '50000', fee_lamports: '0', tx_fee_lamports: '105000', fee_fallback: false }],
+    account: { cash_lamports: '9949895000', positions: [{ mint: MINT_A, token_amount: '50000000', cost_lamports: '50000000' }] },
+  };
+  state.applyBatch(b2);
+  assert.equal((bot.onBatch(state, b2) as any[]).length, 0);
+});
+
+test('profit-floor lock: exits when value falls below +25% after arming at +50%', () => {
+  // Adds disabled here so the test isolates the floor (the add path has its own tests).
+  const bot = createStrategy({ ...DEFAULT_PARAMS, whaleAddSol: 0 });
+  const state = new BotState(hello());
+  const b1 = batch(0, 100, [
+    createEvent(MINT_A, 100, CREATOR),
+    buyTrade(MINT_A, 100, BUYER1, 6n * LAM, 1006n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER2, 6n * LAM, 1012n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER3, 6n * LAM, 1018n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER4, 6n * LAM, 1024n * LAM, 1000n * LAM),
+    buyTrade(MINT_A, 100, BUYER5, 6n * LAM, 1030n * LAM, 1000n * LAM, 30n * LAM),
+  ]);
+  state.applyBatch(b1);
+  bot.onBatch(state, b1);
+  // Fill the initial 0.05 SOL buy (50000 tokens, cost 0.05 SOL).
+  const fill: Batch = {
+    type: 'batch', seq: 1, slot: 102, events: [],
+    marks: [{ mint: MINT_A, slot: 102, virtual_token_reserves: '1000000000000', virtual_quote_reserves: '1030000000000', real_token_reserves: '999000000000', real_quote_reserves: '30000000000' }],
+    fills: [{ client_id: 'o1', mint: MINT_A, side: 'buy', status: 'filled', reason: null, decided_slot: 100, slot: 102, quote_lamports: '50000000', token_amount: '50000', fee_lamports: '0', tx_fee_lamports: '105000', fee_fallback: false }],
+    account: { cash_lamports: '9949895000', positions: [{ mint: MINT_A, token_amount: '50000000', cost_lamports: '50000000' }] },
+  };
+  state.applyBatch(fill);
+  bot.onBatch(state, fill);
+  // Price rises to ~+52%: floor arms (peak ~1.52x basis; trailing stop would only fire below 1.07x).
+  const up: Batch = {
+    type: 'batch', seq: 2, slot: 103, events: [],
+    marks: [{ mint: MINT_A, slot: 103, virtual_token_reserves: '1000000000000', virtual_quote_reserves: '1550000000000', real_token_reserves: '999000000000', real_quote_reserves: '30000000000' }],
+    fills: [],
+    account: { cash_lamports: '9949895000', positions: [{ mint: MINT_A, token_amount: '50000000', cost_lamports: '50000000' }] },
+  };
+  state.applyBatch(up);
+  assert.equal((bot.onBatch(state, up) as any[]).length, 0);
+  // Price falls to ~+18%: below the +25% floor, above the trailing stop's 1.07x — only the floor fires.
+  const down: Batch = {
+    type: 'batch', seq: 3, slot: 104, events: [],
+    marks: [{ mint: MINT_A, slot: 104, virtual_token_reserves: '1000000000000', virtual_quote_reserves: '1200000000000', real_token_reserves: '999000000000', real_quote_reserves: '30000000000' }],
+    fills: [],
+    account: { cash_lamports: '9949895000', positions: [{ mint: MINT_A, token_amount: '50000000', cost_lamports: '50000000' }] },
+  };
+  state.applyBatch(down);
+  const orders = bot.onBatch(state, down) as any[];
+  assert.equal(orders.length, 1);
+  assert.equal(orders[0].side, 'sell');
 });
